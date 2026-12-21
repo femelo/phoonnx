@@ -116,6 +116,10 @@ class VitsTrainingEngine(BaseTrainingEngine):
         phoneme_type = model_config.get("phoneme_type", "")
         phonemizer_model = model_config.get("phonemizer_model", "")
 
+        # Load model
+        # model: VitsModel = VitsModel.load_from_checkpoint(
+        #     checkpoint_path, dataset=None, map_location="cpu",
+        # )
         model = self._load_for_export(checkpoint_path)
         model_g = model.model_g
         num_symbols = model_g.n_vocab

@@ -6,7 +6,7 @@ from typing import Dict, Iterable, List, Optional, Sequence, Union
 
 import torch
 from torch import FloatTensor, LongTensor
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, Sampler
 
 _LOGGER = logging.getLogger("vits.dataset")
 
@@ -91,27 +91,33 @@ class PhoonnxDataset(Dataset):
 
     def __init__(
         self,
-        dataset_paths: List[Union[str, Path]],
+        dataset_paths: Optional[List[Union[str, Path]]] = None,
         max_phoneme_ids: Optional[int] = None,
+        utterances: Optional[Sequence[Utterance]] = None,
     ):
         """
-        Initialize the dataset by loading utterance metadata from one or more dataset files.
+        Initialize the dataset by loading utterance metadata from one or more dataset files,
+        or from a pre-loaded sequence of Utterance objects.
         
         Parameters:
-            dataset_paths (List[Union[str, Path]]): Paths to dataset files (each file contains one JSON utterance per line).
+            dataset_paths (Optional[List[Union[str, Path]]]): Paths to dataset files (each file contains one JSON utterance per line).
             max_phoneme_ids (Optional[int]): If provided, skip utterances whose phoneme ID count exceeds this value.
+            utterances (Optional[Sequence[Utterance]]): Pre-loaded utterances (bypasses loading from files).
         
         Raises:
-            ValueError: If no utterances are loaded from the provided dataset paths.
+            ValueError: If no utterances are loaded.
         """
-        self.utterances: List[Utterance] = []
-
-        for dataset_path in dataset_paths:
-            dataset_path = Path(dataset_path)
-            _LOGGER.debug("Loading dataset: %s", dataset_path)
-            self.utterances.extend(
-                PhoonnxDataset.load_dataset(dataset_path, max_phoneme_ids=max_phoneme_ids)
-            )
+        if utterances is not None:
+            self.utterances: List[Utterance] = list(utterances)
+        else:
+            self.utterances: List[Utterance] = []
+            if dataset_paths:
+                for dataset_path in dataset_paths:
+                    dataset_path = Path(dataset_path)
+                    _LOGGER.debug("Loading dataset: %s", dataset_path)
+                    self.utterances.extend(
+                        PhoonnxDataset.load_dataset(dataset_path, max_phoneme_ids=max_phoneme_ids)
+                    )
         if not self.utterances:
             raise ValueError("No utterances loaded")
 
@@ -207,6 +213,91 @@ class PhoonnxDataset(Dataset):
             word_spans=utt_dict.get("word_spans"),
             teacher_ids=utt_dict.get("teacher_ids"),
         )
+
+
+class RegularizedDataset(Dataset):
+    """
+    Composite dataset wrapping a primary (gold) training dataset and a regularization pool.
+    
+    Indices in [0, primary_len - 1] route to `primary_dataset`.
+    Indices in [primary_len, primary_len + pool_len - 1] route to `pool_dataset`.
+    """
+
+    def __init__(self, primary_dataset: Dataset, pool_dataset: Dataset):
+        self.primary_dataset = primary_dataset
+        self.pool_dataset = pool_dataset
+        self.primary_len = len(primary_dataset)
+        self.pool_len = len(pool_dataset)
+
+    def __len__(self) -> int:
+        return self.primary_len + self.pool_len
+
+    def __getitem__(self, idx: int) -> UtteranceTensors:
+        if idx < self.primary_len:
+            return self.primary_dataset[idx]
+        return self.pool_dataset[idx - self.primary_len]
+
+
+class RegularizedSampler(Sampler[int]):
+    """
+    PyTorch Sampler for data-mixing regularization in TTS training.
+    
+    Guarantees that:
+      1. ALL primary (gold) training items are included in every single epoch.
+      2. Exactly `regularization_count` items are drawn randomly without replacement
+         from the out-of-subset regularization pool.
+      3. The pool selection is refreshed on every epoch with deterministic pseudo-randomness
+         keyed on (seed + epoch * 10007), ensuring exact reproducibility upon checkpoint resume.
+      4. The combined set of items is shuffled together so gold and regularization samples
+         are uniformly distributed across batches throughout the epoch.
+    """
+
+    def __init__(
+        self,
+        primary_len: int,
+        pool_len: int,
+        regularization_count: int,
+        seed: int = 1234,
+        shuffle: bool = True,
+    ):
+        super().__init__()
+        self.primary_len = primary_len
+        self.pool_len = pool_len
+        self.regularization_count = min(regularization_count, pool_len)
+        self.seed = seed
+        self.shuffle = shuffle
+        self.epoch = 0
+
+    def set_epoch(self, epoch: int) -> None:
+        """Update current epoch index (invoked by Lightning / Trainer at each epoch start)."""
+        self.epoch = int(epoch)
+
+    def __len__(self) -> int:
+        return self.primary_len + self.regularization_count
+
+    def __iter__(self):
+        g = torch.Generator()
+        g.manual_seed(self.seed + self.epoch * 10007)
+
+        # 1. Include all primary (gold) training items
+        primary_indices = torch.arange(self.primary_len, dtype=torch.long)
+
+        # 2. Randomly select `regularization_count` items from the pool without replacement
+        if self.regularization_count > 0 and self.pool_len > 0:
+            pool_perm = torch.randperm(self.pool_len, generator=g)
+            selected_pool = pool_perm[: self.regularization_count] + self.primary_len
+            combined = torch.cat([primary_indices, selected_pool])
+        else:
+            combined = primary_indices
+
+        # 3. Shuffle the combined index stream
+        if self.shuffle:
+            shuffled_perm = torch.randperm(len(combined), generator=g)
+            indices = combined[shuffled_perm].tolist()
+        else:
+            indices = combined.tolist()
+
+        yield from indices
 
 
 class UtteranceCollate:

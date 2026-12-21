@@ -389,6 +389,7 @@ def ljspeech_loader(source: str, config: PreprocessorConfig) -> Iterable[Utteran
                     wav_dir / f"{filename.lstrip('0')}.wav"
                 ]
                 for path in potential_paths:
+                    print(path)
                     if path.exists():
                         wav_path = path
                         break
@@ -396,7 +397,8 @@ def ljspeech_loader(source: str, config: PreprocessorConfig) -> Iterable[Utteran
                     break
 
             if not config.skip_audio and not wav_path:
-                _LOGGER.warning("Missing audio file for filename: %s", filename)
+                # print(wav_path)
+                # _LOGGER.warning("Missing audio file for filename: %s", filename)
                 continue
 
             if not config.skip_audio and wav_path and wav_path.stat().st_size == 0:
