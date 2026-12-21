@@ -93,6 +93,14 @@ def _validate_engine(ctx, param, value):
 @click.option('--compile-mode', default='default',
               type=click.Choice(['default', 'reduce-overhead', 'max-autotune', 'max-autotune-no-cudagraphs']),
               help='torch.compile mode (default: default)')
+# Regularization / data mixing
+@click.option('--regularization-dataset', default=None,
+              type=click.Path(exists=True),
+              help='Path to full/remainder dataset directory, jsonl, or training_mix_config.json')
+@click.option('--regularization-count', default=0, type=int,
+              help='Number of random regularization samples to mix each epoch (default: 0 = disabled)')
+@click.option('--learning-rate', default=None, type=float,
+              help='Learning rate override (e.g. decayed LR for fine-tuning on subset)')
 def main(
     dataset_dir: str,
     engine: str,
@@ -120,6 +128,9 @@ def main(
     eval_seed: int,
     use_compile: bool,
     compile_mode: str,
+    regularization_dataset: Optional[str] = None,
+    regularization_count: int = 0,
+    learning_rate: Optional[float] = None,
 ):
     logging.basicConfig(level=logging.DEBUG)
     torch.manual_seed(seed)
@@ -180,6 +191,10 @@ def main(
             validation_split=validation_split,
             num_workers=num_workers,
             log_audio_samples=log_audio_samples,
+            regularization_dataset=regularization_dataset,
+            regularization_count=regularization_count,
+            learning_rate=learning_rate,
+            override_learning_rate=(learning_rate is not None),
         ),
     )
     model = training_engine.create_model(

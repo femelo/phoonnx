@@ -103,7 +103,7 @@ class VitsTrainingEngine(BaseTrainingEngine):
 
         # Load model
         model: VitsModel = VitsModel.load_from_checkpoint(
-            checkpoint_path, dataset=None,
+            checkpoint_path, dataset=None, map_location="cpu",
         )
         model_g = model.model_g
         num_symbols = model_g.n_vocab

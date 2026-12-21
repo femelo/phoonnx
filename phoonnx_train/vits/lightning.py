@@ -9,7 +9,13 @@ from torch.nn import functional as F
 from torch.utils.data import DataLoader, Dataset, random_split
 
 from .commons import slice_segments
-from .dataset import Batch, PhoonnxDataset, UtteranceCollate
+from .dataset import (
+    Batch,
+    PhoonnxDataset,
+    RegularizedDataset,
+    RegularizedSampler,
+    UtteranceCollate,
+)
 from .losses import discriminator_loss, feature_loss, generator_loss, kl_loss
 from .mel_processing import mel_spectrogram_torch, spec_to_mel_torch
 from .models import MultiPeriodDiscriminator, SynthesizerTrn
@@ -71,6 +77,9 @@ class VitsModel(pl.LightningModule):
         n_langs: int = 0,
         # training
         dataset: Optional[List[Union[str, Path]]] = None,
+        regularization_dataset: Optional[Union[str, Path, List[Union[str, Path]]]] = None,
+        regularization_count: int = 0,
+        override_learning_rate: bool = False,
         learning_rate: float = 2e-4,
         betas: Tuple[float, float] = (0.8, 0.99),
         eps: float = 1e-9,
@@ -135,6 +144,7 @@ class VitsModel(pl.LightningModule):
         self._train_dataset: Optional[Dataset] = None
         self._val_dataset: Optional[Dataset] = None
         self._test_dataset: Optional[Dataset] = None
+        self._regularized_sampler: Optional[RegularizedSampler] = None
         self._load_datasets(validation_split, num_test_examples, max_phoneme_ids)
 
         # State kept between training optimizers
@@ -248,6 +258,109 @@ class VitsModel(pl.LightningModule):
             generator=split_generator,
         )
 
+        # --------------------------------------------------------------
+        # Data-mixing regularization: load out-of-subset sample pool
+        # --------------------------------------------------------------
+        reg_ds_param = getattr(self.hparams, "regularization_dataset", None)
+        reg_count = int(getattr(self.hparams, "regularization_count", 0) or 0)
+
+        # Auto-detect mix config from dataset directory if not explicitly passed
+        if not reg_ds_param:
+            for ds_p in (self.hparams.dataset or []):
+                p = Path(ds_p)
+                candidate_dir = p if p.is_dir() else p.parent
+                mix_cfg = candidate_dir / "training_mix_config.json"
+                if mix_cfg.is_file():
+                    try:
+                        import json
+                        with open(mix_cfg, "r", encoding="utf-8") as f:
+                            cfg_data = json.load(f)
+                            if "full_dataset" in cfg_data:
+                                reg_ds_param = cfg_data["full_dataset"]
+                                if reg_count == 0 and "regularization_count" in cfg_data:
+                                    reg_count = int(cfg_data["regularization_count"])
+                                _LOGGER.info(
+                                    "Auto-detected mix config from %s: full_dataset=%s, reg_count=%d",
+                                    mix_cfg, reg_ds_param, reg_count,
+                                )
+                                break
+                    except Exception as e:
+                        _LOGGER.warning("Could not read %s: %s", mix_cfg, e)
+
+        reg_paths = []
+        if reg_ds_param:
+            if isinstance(reg_ds_param, (str, Path)):
+                p = Path(reg_ds_param)
+                if p.is_file() and p.suffix == ".json" and not p.name.endswith(".jsonl"):
+                    try:
+                        import json
+                        with open(p, "r", encoding="utf-8") as f:
+                            cfg_data = json.load(f)
+                            if "full_dataset" in cfg_data:
+                                reg_paths.append(Path(cfg_data["full_dataset"]))
+                            if reg_count == 0 and "regularization_count" in cfg_data:
+                                reg_count = int(cfg_data["regularization_count"])
+                    except Exception as e:
+                        _LOGGER.warning("Could not read %s: %s", p, e)
+                elif p.is_dir():
+                    reg_paths.append(p / "dataset.jsonl")
+                else:
+                    reg_paths.append(p)
+            elif isinstance(reg_ds_param, (list, tuple)):
+                for p in reg_ds_param:
+                    p = Path(p)
+                    reg_paths.append(p / "dataset.jsonl" if p.is_dir() else p)
+
+        self._regularized_sampler = None
+        if reg_paths and reg_count > 0:
+            existing_reg_paths = [p for p in reg_paths if p.exists()]
+            if not existing_reg_paths:
+                _LOGGER.warning("Regularization dataset path(s) not found: %s", reg_paths)
+            else:
+                _LOGGER.info(
+                    "Loading regularization pool dataset from: %s (sampling %d items per epoch)",
+                    existing_reg_paths,
+                    reg_count,
+                )
+                reg_raw_ds = PhoonnxDataset(
+                    existing_reg_paths, max_phoneme_ids=max_phoneme_ids
+                )
+
+                # Filter out any utterances already present in full_dataset (the gold dataset)
+                gold_audio_names = {utt.audio_norm_path.name for utt in full_dataset.utterances}
+                gold_spec_names = {utt.audio_spec_path.name for utt in full_dataset.utterances}
+                pool_utterances = [
+                    utt
+                    for utt in reg_raw_ds.utterances
+                    if utt.audio_norm_path.name not in gold_audio_names
+                    and utt.audio_spec_path.name not in gold_spec_names
+                ]
+
+                if not pool_utterances:
+                    _LOGGER.warning(
+                        "All %d utterances in regularization dataset already belong to the gold dataset! Regularization disabled.",
+                        len(reg_raw_ds),
+                    )
+                else:
+                    pool_dataset = PhoonnxDataset(utterances=pool_utterances)
+                    primary_train_dataset = self._train_dataset
+                    self._train_dataset = RegularizedDataset(primary_train_dataset, pool_dataset)
+                    self._regularized_sampler = RegularizedSampler(
+                        primary_len=len(primary_train_dataset),
+                        pool_len=len(pool_dataset),
+                        regularization_count=reg_count,
+                        seed=self.hparams.seed,
+                        shuffle=True,
+                    )
+                    _LOGGER.info(
+                        "✓ Regularization enabled: %d gold training utterances + %d random pool samples (from %d available) = %d total utterances per epoch (~%d batches/epoch)",
+                        len(primary_train_dataset),
+                        min(reg_count, len(pool_dataset)),
+                        len(pool_dataset),
+                        len(self._regularized_sampler),
+                        len(self._regularized_sampler) // max(1, self.hparams.batch_size),
+                    )
+
     def forward(self, text, text_lengths, scales, sid=None, speaker_embedding=None, lid=None):
         noise_scale = scales[0]
         length_scale = scales[1]
@@ -274,6 +387,15 @@ class VitsModel(pl.LightningModule):
         )
 
     def train_dataloader(self):
+        if self._regularized_sampler is not None:
+            return DataLoader(
+                self._train_dataset,
+                batch_size=self.hparams.batch_size,
+                sampler=self._regularized_sampler,
+                collate_fn=self._make_collate(),
+                num_workers=self.hparams.num_workers,
+                pin_memory=True,
+            )
         return DataLoader(
             self._train_dataset,
             collate_fn=self._make_collate(),
@@ -297,6 +419,28 @@ class VitsModel(pl.LightningModule):
             num_workers=self.hparams.num_workers,
             batch_size=self.hparams.batch_size,
         )
+
+    def on_train_start(self):
+        super().on_train_start()
+        if getattr(self.hparams, "override_learning_rate", False):
+            target_lr = float(self.hparams.learning_rate)
+            for opt in self.optimizers():
+                for param_group in opt.param_groups:
+                    param_group["lr"] = target_lr
+            _LOGGER.info("Explicit learning rate applied to optimizers: %e", target_lr)
+
+    def on_train_epoch_start(self):
+        super().on_train_epoch_start()
+        if self._regularized_sampler is not None:
+            self._regularized_sampler.set_epoch(self.current_epoch)
+            if self.current_epoch == 0 or self.current_epoch % 20 == 0:
+                _LOGGER.info(
+                    "Epoch %d: Regularization sampling active (%d gold + %d pool samples = %d total)",
+                    self.current_epoch,
+                    self._regularized_sampler.primary_len,
+                    self._regularized_sampler.regularization_count,
+                    len(self._regularized_sampler),
+                )
 
     def training_step(self, batch: Batch, batch_idx: int):
         # Manual optimization (pytorch-lightning >= 2.0): run the generator
